@@ -35,3 +35,9 @@ exp*
 eval_tnt/TrainingSet
 dtu_eval/Offical_DTU_Dataset
 __pycache__
+.codex-logs/
+data/
+*.egg-info/
+.ninja_deps
+.ninja_log
+build.ninja

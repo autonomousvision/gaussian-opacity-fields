@@ -22,6 +22,7 @@ if("$ENV{CUDAARCHS}" STREQUAL "")
   execute_process(COMMAND "${PYTHON_EXECUTABLE}" -c "import torch.utils.cpp_extension;print(' '.join(sorted(set(x.split('_')[-1] for x in torch.utils.cpp_extension._get_cuda_arch_flags()))),end='')" COMMAND_ERROR_IS_FATAL ANY OUTPUT_VARIABLE CMAKE_CUDA_ARCHITECTURES)
 endif()
 
+execute_process(COMMAND "${PYTHON_EXECUTABLE}" -c "import torch,sys; sys.stdout.write(str(int(torch._C._GLIBCXX_USE_CXX11_ABI)))" COMMAND_ERROR_IS_FATAL ANY OUTPUT_VARIABLE TORCH_CXX11_ABI)
 # Setup everything
 message(STATUS "Using torch libraries: ${TORCH_LIBRARY_DIRS}")
 message(STATUS "Using torch includes: ${TORCH_INCLUDE_DIRS}")
@@ -31,4 +32,4 @@ include_directories(${TORCH_INCLUDE_DIRS})
 link_directories(${TORCH_LIBRARY_DIRS})
 set(TORCH_LIBRARIES c10 torch torch_cpu torch_python)
 string(APPEND CMAKE_CUDA_FLAGS " -D__CUDA_NO_HALF_OPERATORS__ -D__CUDA_NO_HALF_CONVERSIONS__ -D__CUDA_NO_HALF2_OPERATORS__ --expt-relaxed-constexpr --compiler-options '-fPIC' -O3 --use_fast_math")
-string(APPEND CMAKE_CXX_FLAGS " -Wno-deprecated-declarations -D_GLIBCXX_USE_CXX11_ABI=0")
+string(APPEND CMAKE_CXX_FLAGS " -Wno-deprecated-declarations -D_GLIBCXX_USE_CXX11_ABI=${TORCH_CXX11_ABI}")
