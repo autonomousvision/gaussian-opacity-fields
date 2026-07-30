@@ -12,6 +12,12 @@ import numpy as np
 import trimesh
 from tetranerf.utils.extension import cpp
 from utils.robust_field import StreamingLowerQuantile, camera_frustum_mask
+from utils.root_refinement import (
+    canonical_edge_reverse_mask,
+    interpolate_bracket_endpoints,
+    refine_root_brackets,
+    select_root_brackets,
+)
 from utils.tetmesh import marching_tetrahedra
 
 @torch.no_grad()
@@ -132,11 +138,15 @@ def evaluate_alpha(
 evaluage_alpha = evaluate_alpha
 
 
-def _mesh_stem(aggregation, quantile):
+def _mesh_stem(aggregation, quantile, root_subdivisions=1):
     if aggregation == "hard_min":
-        return "mesh_binary_search"
-    quantile_tag = ("{:g}".format(quantile)).replace("-", "m").replace(".", "p")
-    return "mesh_quantile_q{}".format(quantile_tag)
+        stem = "mesh_binary_search"
+    else:
+        quantile_tag = ("{:g}".format(quantile)).replace("-", "m").replace(".", "p")
+        stem = "mesh_quantile_q{}".format(quantile_tag)
+    if root_subdivisions > 1:
+        stem = "{}_sub{}".format(stem, root_subdivisions)
+    return stem
 
 
 @torch.no_grad()
@@ -157,7 +167,13 @@ def marching_tetrahedra_with_binary_search(
     opacity_quantile=0.2,
     min_valid_views=2,
     visibility_gate="frustum",
+    root_subdivisions=1,
+    binary_steps=8,
 ):
+    if root_subdivisions < 1:
+        raise ValueError("root_subdivisions must be positive")
+    if binary_steps < 1:
+        raise ValueError("binary_steps must be positive")
     render_path = os.path.join(model_path, name, "ours_{}".format(iteration), "fusion")
 
     makedirs(render_path, exist_ok=True)
@@ -228,74 +244,186 @@ def marching_tetrahedra_with_binary_search(
     
     end_points, end_sdf = verts_list[0]
     end_scales = scale_list[0]
-    
+
     faces=faces_list[0].cpu().numpy()
-    points = (end_points[:, 0, :] + end_points[:, 1, :]) / 2.
-        
-    left_points = end_points[:, 0, :]
-    right_points = end_points[:, 1, :]
-    left_sdf = end_sdf[:, 0, :]
-    right_sdf = end_sdf[:, 1, :]
     left_scale = end_scales[:, 0, 0]
     right_scale = end_scales[:, 1, 0]
-    distance = torch.norm(left_points - right_points, dim=-1)
+    distance = torch.norm(end_points[:, 0, :] - end_points[:, 1, :], dim=-1)
     scale = left_scale + right_scale
-    
-    n_binary_steps = 8
-    for step in range(n_binary_steps):
-        print("binary search in step {}".format(step))
-        mid_points = (left_points + right_points) / 2
-        alpha = evaluate_alpha(
-            mid_points,
-            views,
-            gaussians,
-            pipeline,
-            background,
-            kernel_size,
-            **field_options
-        )
-        mid_sdf = alpha_to_sdf(alpha).reshape(-1, 1)
-        
-        ind_low = ((mid_sdf < 0) & (left_sdf < 0)) | ((mid_sdf > 0) & (left_sdf > 0))
+    root_valid_mask = torch.ones(
+        end_points.shape[0], dtype=torch.bool, device=end_points.device
+    )
 
-        left_sdf[ind_low] = mid_sdf[ind_low]
-        right_sdf[~ind_low] = mid_sdf[~ind_low]
-        left_points[ind_low.flatten()] = mid_points[ind_low.flatten()]
-        right_points[~ind_low.flatten()] = mid_points[~ind_low.flatten()]
-    
-        points = (left_points + right_points) / 2
-        if step not in [7]:
-            continue
-        
-        if texture_mesh:
-            _, color = evaluate_alpha(
-                points,
+    if end_points.shape[0] == 0:
+        points = end_points[:, 0, :]
+        print("root refinement skipped: no active tetrahedral edges")
+    elif root_subdivisions > 1:
+        reverse_edges = canonical_edge_reverse_mask(end_points)
+        reverse_shape = (end_points.shape[0], 1, 1)
+        edge_points = torch.where(
+            reverse_edges.reshape(reverse_shape),
+            end_points.flip(1),
+            end_points,
+        )
+        edge_sdf = torch.where(
+            reverse_edges.reshape(reverse_shape),
+            end_sdf.flip(1),
+            end_sdf,
+        )
+        print(
+            "root bracket pre-sampling: {} subdivisions ({} internal samples)".format(
+                root_subdivisions, root_subdivisions - 1
+            )
+        )
+        sampled_sdf = [edge_sdf[:, 0, 0]]
+        edge_delta = edge_points[:, 1, :] - edge_points[:, 0, :]
+        for subdivision in range(1, root_subdivisions):
+            fraction = float(subdivision) / float(root_subdivisions)
+            sample_points = edge_points[:, 0, :] + fraction * edge_delta
+            sample_alpha = evaluate_alpha(
+                sample_points,
                 views,
                 gaussians,
                 pipeline,
                 background,
                 kernel_size,
-                return_color=True,
                 **field_options
             )
-            vertex_colors=(color.cpu().numpy() * 255).astype(np.uint8)
-        else:
-            vertex_colors=None
-        mesh = trimesh.Trimesh(vertices=points.cpu().numpy(), faces=faces, vertex_colors=vertex_colors, process=False)
-        
-        # filter
-        if filter_mesh:
-            mask = (distance <= scale).cpu().numpy()
-            face_mask = mask[faces].all(axis=1)
-            mesh.update_vertices(mask)
-            mesh.update_faces(face_mask)
-        
-        mesh_filename = "{}_{}.ply".format(
-            _mesh_stem(opacity_aggregation, opacity_quantile), step
+            sampled_sdf.append(sample_alpha - 0.5)
+        sampled_sdf.append(edge_sdf[:, 1, 0])
+        sampled_sdf = torch.stack(sampled_sdf, dim=1)
+
+        selection = select_root_brackets(sampled_sdf)
+        bracket_points = interpolate_bracket_endpoints(
+            edge_points,
+            selection.bracket_indices,
+            root_subdivisions,
         )
-        mesh_path = os.path.join(render_path, mesh_filename)
-        mesh.export(mesh_path)
-        print("exported mesh: {}".format(mesh_path))
+        bracket_sdf = sampled_sdf.gather(1, selection.bracket_indices).unsqueeze(-1)
+        left_points = bracket_points[:, 0, :]
+        right_points = bracket_points[:, 1, :]
+        left_sdf = bracket_sdf[:, 0, :]
+        right_sdf = bracket_sdf[:, 1, :]
+
+        def evaluate_signed(sample_points):
+            sample_alpha = evaluate_alpha(
+                sample_points,
+                views,
+                gaussians,
+                pipeline,
+                background,
+                kernel_size,
+                **field_options
+            )
+            return sample_alpha - 0.5
+
+        refinement = refine_root_brackets(
+            left_points,
+            right_points,
+            left_sdf,
+            right_sdf,
+            evaluate_signed,
+            binary_steps,
+        )
+        points = refinement.points
+        root_valid_mask = ~(
+            refinement.unbracketed | refinement.nonfinite_midpoints
+        )
+
+        edge_count = selection.bracket_count.numel()
+        multiple_count = int(selection.multiple_brackets.sum().item())
+        fallback_count = int(selection.no_bracket.sum().item())
+        exact_count = int(refinement.exact_roots.sum().item())
+        unbracketed_count = int(refinement.unbracketed.sum().item())
+        nonfinite_count = int(refinement.nonfinite_midpoints.sum().item())
+        max_brackets = (
+            int(selection.bracket_count.max().item()) if edge_count else 0
+        )
+        print(
+            "root bracket diagnostics: multiple={}/{}, fallback={}/{}, "
+            "exact={}/{}, unbracketed={}/{}, nonfinite_midpoint={}/{}, "
+            "max_candidates={}".format(
+                multiple_count,
+                edge_count,
+                fallback_count,
+                edge_count,
+                exact_count,
+                edge_count,
+                unbracketed_count,
+                edge_count,
+                nonfinite_count,
+                edge_count,
+                max_brackets,
+            )
+        )
+    else:
+        # Keep the original views and in-place bisection path exactly when
+        # subdivision is disabled, including its memory footprint.
+        left_points = end_points[:, 0, :]
+        right_points = end_points[:, 1, :]
+        left_sdf = end_sdf[:, 0, :]
+        right_sdf = end_sdf[:, 1, :]
+        for step in range(binary_steps):
+            print("binary search in step {}".format(step))
+            mid_points = (left_points + right_points) / 2
+            alpha = evaluate_alpha(
+                mid_points,
+                views,
+                gaussians,
+                pipeline,
+                background,
+                kernel_size,
+                **field_options
+            )
+            mid_sdf = alpha_to_sdf(alpha).reshape(-1, 1)
+
+            ind_low = ((mid_sdf < 0) & (left_sdf < 0)) | ((mid_sdf > 0) & (left_sdf > 0))
+
+            left_sdf[ind_low] = mid_sdf[ind_low]
+            right_sdf[~ind_low] = mid_sdf[~ind_low]
+            left_points[ind_low.flatten()] = mid_points[ind_low.flatten()]
+            right_points[~ind_low.flatten()] = mid_points[~ind_low.flatten()]
+
+            points = (left_points + right_points) / 2
+
+    if texture_mesh and points.shape[0] > 0:
+        _, color = evaluate_alpha(
+            points,
+            views,
+            gaussians,
+            pipeline,
+            background,
+            kernel_size,
+            return_color=True,
+            **field_options
+        )
+        vertex_colors=(color.cpu().numpy() * 255).astype(np.uint8)
+    else:
+        vertex_colors=None
+    mesh = trimesh.Trimesh(vertices=points.cpu().numpy(), faces=faces, vertex_colors=vertex_colors, process=False)
+
+    # Reject numerically invalid root vertices even when geometric filtering
+    # is disabled; otherwise their incident faces would contain pseudo-roots.
+    mask = root_valid_mask
+    if filter_mesh:
+        mask = mask & (distance <= scale)
+    if filter_mesh or not bool(root_valid_mask.all().item()):
+        mask = mask.cpu().numpy()
+        face_mask = mask[faces].all(axis=1)
+        mesh.update_vertices(mask)
+        mesh.update_faces(face_mask)
+
+    mesh_filename = "{}_{}.ply".format(
+        _mesh_stem(
+            opacity_aggregation,
+            opacity_quantile,
+            root_subdivisions,
+        ),
+        binary_steps - 1,
+    )
+    mesh_path = os.path.join(render_path, mesh_filename)
+    mesh.export(mesh_path)
+    print("exported mesh: {}".format(mesh_path))
 
     # linear interpolation
     # right_sdf *= -1
@@ -316,6 +444,8 @@ def extract_mesh(
     opacity_quantile=0.2,
     min_valid_views=2,
     visibility_gate="frustum",
+    root_subdivisions=1,
+    binary_steps=8,
 ):
     with torch.no_grad():
         gaussians = GaussianModel(dataset.sh_degree)
@@ -345,6 +475,8 @@ def extract_mesh(
             opacity_quantile=opacity_quantile,
             min_valid_views=min_valid_views,
             visibility_gate=visibility_gate,
+            root_subdivisions=root_subdivisions,
+            binary_steps=binary_steps,
         )
 
 if __name__ == "__main__":
@@ -365,6 +497,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--opacity-quantile", default=0.2, type=float)
     parser.add_argument("--min-valid-views", default=2, type=int)
+    parser.add_argument("--root-subdivisions", default=1, type=int)
+    parser.add_argument("--binary-steps", default=8, type=int)
     parser.add_argument(
         "--visibility-gate",
         choices=("none", "frustum"),
@@ -383,6 +517,10 @@ if __name__ == "__main__":
         raise ValueError("--opacity-quantile must be in [0, 1]")
     if args.min_valid_views < 1:
         raise ValueError("--min-valid-views must be positive")
+    if args.root_subdivisions < 1:
+        raise ValueError("--root-subdivisions must be positive")
+    if args.binary_steps < 1:
+        raise ValueError("--binary-steps must be positive")
     if not args.near < args.far:
         raise ValueError("--near must be smaller than --far")
 
@@ -398,4 +536,6 @@ if __name__ == "__main__":
         opacity_quantile=args.opacity_quantile,
         min_valid_views=args.min_valid_views,
         visibility_gate=args.visibility_gate,
+        root_subdivisions=args.root_subdivisions,
+        binary_steps=args.binary_steps,
     )

@@ -102,5 +102,23 @@ class EvaluateAlphaTest(unittest.TestCase):
         torch.testing.assert_close(field, torch.tensor([0.7, 0.6]))
 
 
+class MeshStemTest(unittest.TestCase):
+    def test_default_stems_preserve_existing_names(self):
+        self.assertEqual(
+            extract_mesh._mesh_stem("hard_min", 0.2),
+            "mesh_binary_search",
+        )
+        self.assertEqual(
+            extract_mesh._mesh_stem("quantile", 0.2),
+            "mesh_quantile_q0p2",
+        )
+
+    def test_subdivision_stem_is_distinct(self):
+        self.assertEqual(
+            extract_mesh._mesh_stem("quantile", 0.2, 4),
+            "mesh_quantile_q0p2_sub4",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

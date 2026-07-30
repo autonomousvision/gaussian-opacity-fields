@@ -14,11 +14,20 @@ DEFAULT_SCENES = [24, 37, 40, 55, 63, 65, 69, 83, 97, 105, 106, 110, 114, 118, 1
 DEFAULT_CHECKPOINTS = [1000, 3000, 5000, 7000, 10000, 15000, 20000, 25000, 30000]
 
 
-def mesh_filename(opacity_aggregation, opacity_quantile):
+def mesh_filename(
+    opacity_aggregation,
+    opacity_quantile,
+    root_subdivisions=1,
+    binary_steps=8,
+):
     if opacity_aggregation == "hard_min":
-        return "mesh_binary_search_7.ply"
-    quantile_tag = ("{:g}".format(opacity_quantile)).replace("-", "m").replace(".", "p")
-    return "mesh_quantile_q{}_7.ply".format(quantile_tag)
+        stem = "mesh_binary_search"
+    else:
+        quantile_tag = ("{:g}".format(opacity_quantile)).replace("-", "m").replace(".", "p")
+        stem = "mesh_quantile_q{}".format(quantile_tag)
+    if root_subdivisions > 1:
+        stem = "{}_sub{}".format(stem, root_subdivisions)
+    return "{}_{}.ply".format(stem, binary_steps - 1)
 
 
 def parse_args():
@@ -36,6 +45,8 @@ def parse_args():
     )
     parser.add_argument("--opacity-quantile", type=float, default=0.2)
     parser.add_argument("--min-valid-views", type=int, default=2)
+    parser.add_argument("--root-subdivisions", type=int, default=1)
+    parser.add_argument("--binary-steps", type=int, default=8)
     parser.add_argument(
         "--visibility-gate",
         choices=("none", "frustum"),
@@ -93,7 +104,10 @@ def run_scene(gpu, scene, args):
     model = Path(args.output_dir) / f"scan{scene}"
     final_point_cloud = model / "point_cloud/iteration_30000/point_cloud.ply"
     extracted_mesh = model / "test/ours_30000/fusion" / mesh_filename(
-        args.opacity_aggregation, args.opacity_quantile
+        args.opacity_aggregation,
+        args.opacity_quantile,
+        args.root_subdivisions,
+        args.binary_steps,
     )
 
     print(f"\nStarting DTU scan{scene} on GPU {gpu}", flush=True)
@@ -139,6 +153,10 @@ def run_scene(gpu, scene, args):
             str(args.min_valid_views),
             "--visibility-gate",
             args.visibility_gate,
+            "--root-subdivisions",
+            str(args.root_subdivisions),
+            "--binary-steps",
+            str(args.binary_steps),
         ]
         if args.filter_mesh:
             command.append("--filter_mesh")
@@ -192,6 +210,10 @@ def main():
         raise ValueError("--opacity-quantile must be in [0, 1]")
     if args.min_valid_views < 1:
         raise ValueError("--min-valid-views must be positive")
+    if args.root_subdivisions < 1:
+        raise ValueError("--root-subdivisions must be positive")
+    if args.binary_steps < 1:
+        raise ValueError("--binary-steps must be positive")
     gpus = resolve_gpus(args)
     if len(gpus) != 1 and len(args.scenes) > 1:
         raise ValueError(
