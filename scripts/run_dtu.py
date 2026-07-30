@@ -7,9 +7,6 @@ import shlex
 import subprocess
 import sys
 
-import GPUtil
-
-
 DEFAULT_SCENES = [24, 37, 40, 55, 63, 65, 69, 83, 97, 105, 106, 110, 114, 118, 122]
 DEFAULT_CHECKPOINTS = [1000, 3000, 5000, 7000, 10000, 15000, 20000, 25000, 30000]
 
@@ -28,6 +25,44 @@ def mesh_filename(
     if root_subdivisions > 1:
         stem = "{}_sub{}".format(stem, root_subdivisions)
     return "{}_{}.ply".format(stem, binary_steps - 1)
+
+
+def evaluation_output_dir(model, iteration, extracted_mesh):
+    """Keep evaluator artifacts separate from extraction and legacy TSDF."""
+
+    return (
+        Path(model)
+        / "test"
+        / "ours_{}".format(iteration)
+        / "evaluation"
+        / Path(extracted_mesh).stem
+    )
+
+
+def build_evaluation_command(
+    model,
+    iteration,
+    extracted_mesh,
+    eval_out_dir,
+    scan_id,
+    python_executable=None,
+):
+    if python_executable is None:
+        python_executable = sys.executable
+    return [
+        python_executable,
+        "evaluate_dtu_mesh.py",
+        "-m",
+        str(model),
+        "--iteration",
+        str(iteration),
+        "--mesh-path",
+        str(extracted_mesh),
+        "--eval-out-dir",
+        str(eval_out_dir),
+        "--scan_id",
+        str(scan_id),
+    ]
 
 
 def parse_args():
@@ -109,6 +144,9 @@ def run_scene(gpu, scene, args):
         args.root_subdivisions,
         args.binary_steps,
     )
+    eval_out_dir = evaluation_output_dir(
+        model, 30000, extracted_mesh
+    )
 
     print(f"\nStarting DTU scan{scene} on GPU {gpu}", flush=True)
 
@@ -178,20 +216,21 @@ def run_scene(gpu, scene, args):
     if not args.skip_evaluation:
         if not args.dry_run:
             require_path(extracted_mesh, "extracted mesh")
-        command = [
-            sys.executable,
-            "evaluate_dtu_mesh.py",
-            "-m",
-            str(model),
-            "--iteration",
-            "30000",
-        ]
+        command = build_evaluation_command(
+            model=model,
+            iteration=30000,
+            extracted_mesh=extracted_mesh,
+            eval_out_dir=eval_out_dir,
+            scan_id=scene,
+        )
         run_step("evaluate", command, gpu, args.dry_run)
 
     print(f"\nFinished DTU scan{scene} on GPU {gpu}", flush=True)
 
 
 def resolve_gpus(args):
+    import GPUtil
+
     if args.gpus:
         return args.gpus
     available = GPUtil.getAvailable(order="first", limit=10)
