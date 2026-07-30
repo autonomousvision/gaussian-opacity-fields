@@ -14,6 +14,13 @@ DEFAULT_SCENES = [24, 37, 40, 55, 63, 65, 69, 83, 97, 105, 106, 110, 114, 118, 1
 DEFAULT_CHECKPOINTS = [1000, 3000, 5000, 7000, 10000, 15000, 20000, 25000, 30000]
 
 
+def mesh_filename(opacity_aggregation, opacity_quantile):
+    if opacity_aggregation == "hard_min":
+        return "mesh_binary_search_7.ply"
+    quantile_tag = ("{:g}".format(opacity_quantile)).replace("-", "m").replace(".", "p")
+    return "mesh_quantile_q{}_7.ply".format(quantile_tag)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenes", nargs="+", type=int, default=DEFAULT_SCENES)
@@ -22,6 +29,18 @@ def parse_args():
     parser.add_argument("--output-dir", default="exp_dtu/release")
     parser.add_argument("--mesh-near", type=float, default=0.2)
     parser.add_argument("--mesh-far", type=float, default=3.0)
+    parser.add_argument(
+        "--opacity-aggregation",
+        choices=("hard_min", "quantile"),
+        default="hard_min",
+    )
+    parser.add_argument("--opacity-quantile", type=float, default=0.2)
+    parser.add_argument("--min-valid-views", type=int, default=2)
+    parser.add_argument(
+        "--visibility-gate",
+        choices=("none", "frustum"),
+        default="frustum",
+    )
     filter_mesh = parser.add_mutually_exclusive_group()
     filter_mesh.add_argument(
         "--filter-mesh",
@@ -73,7 +92,9 @@ def run_scene(gpu, scene, args):
     source = Path(f"DTU_mask/scan{scene}")
     model = Path(args.output_dir) / f"scan{scene}"
     final_point_cloud = model / "point_cloud/iteration_30000/point_cloud.ply"
-    binary_mesh = model / "test/ours_30000/fusion/mesh_binary_search_7.ply"
+    extracted_mesh = model / "test/ours_30000/fusion" / mesh_filename(
+        args.opacity_aggregation, args.opacity_quantile
+    )
 
     print(f"\nStarting DTU scan{scene} on GPU {gpu}", flush=True)
 
@@ -110,12 +131,20 @@ def run_scene(gpu, scene, args):
             str(args.mesh_near),
             "--far",
             str(args.mesh_far),
+            "--opacity-aggregation",
+            args.opacity_aggregation,
+            "--opacity-quantile",
+            str(args.opacity_quantile),
+            "--min-valid-views",
+            str(args.min_valid_views),
+            "--visibility-gate",
+            args.visibility_gate,
         ]
         if args.filter_mesh:
             command.append("--filter_mesh")
         run_step("mesh", command, gpu, args.dry_run)
     elif not args.dry_run:
-        require_path(binary_mesh, "binary-search mesh")
+        require_path(extracted_mesh, "extracted mesh")
 
     if not args.skip_tsdf:
         command = [
@@ -130,7 +159,7 @@ def run_scene(gpu, scene, args):
 
     if not args.skip_evaluation:
         if not args.dry_run:
-            require_path(binary_mesh, "binary-search mesh")
+            require_path(extracted_mesh, "extracted mesh")
         command = [
             sys.executable,
             "evaluate_dtu_mesh.py",
@@ -159,6 +188,10 @@ def main():
     args = parse_args()
     if not 0 < args.mesh_near < args.mesh_far:
         raise ValueError("--mesh-near and --mesh-far must satisfy 0 < near < far")
+    if not 0.0 <= args.opacity_quantile <= 1.0:
+        raise ValueError("--opacity-quantile must be in [0, 1]")
+    if args.min_valid_views < 1:
+        raise ValueError("--min-valid-views must be positive")
     gpus = resolve_gpus(args)
     if len(gpus) != 1 and len(args.scenes) > 1:
         raise ValueError(

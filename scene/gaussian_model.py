@@ -24,8 +24,8 @@ import trimesh
 from utils.vis_utils import save_points
 from scene.appearance_network import AppearanceNetwork
 from scene.cameras import Camera
-from einops import einsum
 from typing import List
+from utils.robust_field import frustum_mask
 
 @torch.no_grad()
 def get_frustum_mask(
@@ -35,60 +35,13 @@ def get_frustum_mask(
     far: float = 1e6,
     chunk_size: int = 200_000,
 ):
-    H, W = cameras[0].image_height, cameras[0].image_width
-
-    intrinsics = torch.stack(
-        [
-            torch.Tensor(
-                [[cam.focal_x, 0, W / 2],
-                 [0, cam.focal_y, H / 2],
-                 [0, 0, 1]]
-            ) for cam in cameras
-        ],
-        dim=0
-    ).to(points.device)
-
-    view_matrices = torch.stack(
-        [cam.world_view_transform for cam in cameras], dim=0
-    ).transpose(1, 2)
-
-    # Projecting every tetrahedral candidate into every camera at once can
-    # exceed GPU memory (for DTU scan24 this creates more than 7 GiB of
-    # intermediate tensors). Chunking over points preserves the result while
-    # bounding peak memory.
-    mask = torch.empty(points.shape[0], dtype=torch.bool, device=points.device)
-    for start in range(0, points.shape[0], chunk_size):
-        end = min(start + chunk_size, points.shape[0])
-        point_chunk = points[start:end]
-        ones = torch.ones_like(point_chunk[:, :1])
-        homo_points = torch.cat([point_chunk, ones], dim=-1)
-
-        view_points = einsum(
-            view_matrices,
-            homo_points,
-            'n_view b c, N c -> n_view N b',
-        )[:, :, :3]
-        uv_points = einsum(
-            intrinsics,
-            view_points,
-            'n_view b c, n_view N c -> n_view N b',
-        )
-
-        z = uv_points[:, :, -1:]
-        uv_points = uv_points[:, :, :2] / z
-        u, v = uv_points[:, :, 0], uv_points[:, :, 1]
-        depth = view_points[:, :, -1]
-        in_frustum = (
-            (depth >= near)
-            & (depth <= far)
-            & (u >= 0)
-            & (u <= W - 1)
-            & (v >= 0)
-            & (v <= H - 1)
-        )
-        mask[start:end] = torch.any(in_frustum, dim=0)
-
-    return mask
+    return frustum_mask(
+        points,
+        cameras,
+        near=near,
+        far=far,
+        chunk_size=chunk_size,
+    )
 
 
 class GaussianModel:
