@@ -4,6 +4,8 @@ import torch.nn.functional as F
 from scene import Scene
 import cv2
 import os
+import subprocess
+import sys
 import random
 from os import makedirs, path
 from argparse import ArgumentParser
@@ -187,9 +189,22 @@ def evaluate_mesh(dataset : ModelParams, iteration : int, DTU_PATH : str):
     out_dir = os.path.join(dataset.model_path, "test/ours_{}".format(iteration), mesh_dir)
     scan = dataset.model_path.split("/")[-1][4:]
     
-    cmd = f"python dtu_eval/eval.py --data {aligned_mesh_file} --scan {scan} --mode mesh --dataset_dir {DTU_PATH} --vis_out_dir {out_dir}"
-    print(cmd)
-    os.system(cmd)
+    cmd = [
+        sys.executable,
+        "dtu_eval/eval.py",
+        "--data",
+        aligned_mesh_file,
+        "--scan",
+        scan,
+        "--mode",
+        "mesh",
+        "--dataset_dir",
+        DTU_PATH,
+        "--vis_out_dir",
+        out_dir,
+    ]
+    print(" ".join(cmd))
+    subprocess.run(cmd, check=True)
     
 if __name__ == "__main__":
     # Set up command line argument parser

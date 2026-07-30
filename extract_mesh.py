@@ -41,16 +41,22 @@ def marching_tetrahedra_with_binary_search(model_path, name, iteration, views, g
     
     # generate tetra points here
     points, points_scale = gaussians.get_tetra_points(views, near, far)
-    # load cell if exists
-    if os.path.exists(os.path.join(render_path, "cells.pt")):
-        print("load existing cells")
-        cells = torch.load(os.path.join(render_path, "cells.pt"))
+    print(
+        f"tetra points after frustum culling: {points.shape[0]} "
+        f"(near={near:g}, far={far:g})"
+    )
+    cells_path = os.path.join(
+        render_path,
+        f"cells_near_{near:g}_far_{far:g}.pt",
+    )
+    # Cache topology per depth range: changing near/far changes point indices.
+    if os.path.exists(cells_path):
+        print(f"load existing cells: {cells_path}")
+        cells = torch.load(cells_path)
     else:
-        # create cell and save cells
-        print("create cells and save")
+        print(f"create cells and save: {cells_path}")
         cells = cpp.triangulate(points)
-        # we should filter the cell if it is larger than the gaussians
-        torch.save(cells, os.path.join(render_path, "cells.pt"))
+        torch.save(cells, cells_path)
     
     # evaluate alpha
     alpha = evaluage_alpha(points, views, gaussians, pipeline, background, kernel_size)

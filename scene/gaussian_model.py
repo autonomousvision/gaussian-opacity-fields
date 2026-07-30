@@ -28,7 +28,13 @@ from einops import einsum
 from typing import List
 
 @torch.no_grad()
-def get_frustum_mask(points: torch.Tensor, cameras: List[Camera], near: float = 0.02, far: float = 1e6):
+def get_frustum_mask(
+    points: torch.Tensor,
+    cameras: List[Camera],
+    near: float = 0.02,
+    far: float = 1e6,
+    chunk_size: int = 200_000,
+):
     H, W = cameras[0].image_height, cameras[0].image_width
 
     intrinsics = torch.stack(
@@ -38,37 +44,50 @@ def get_frustum_mask(points: torch.Tensor, cameras: List[Camera], near: float = 
                  [0, cam.focal_y, H / 2],
                  [0, 0, 1]]
             ) for cam in cameras
-        ], 
+        ],
         dim=0
     ).to(points.device)
 
-    # full_proj_matrices: (n_view, 4, 4)
     view_matrices = torch.stack(
         [cam.world_view_transform for cam in cameras], dim=0
     ).transpose(1, 2)
 
-    ones = torch.ones_like(points[:, 0]).unsqueeze(-1)
-    # homo_points: (N, 4)
-    homo_points = torch.cat([points, ones], dim=-1)
+    # Projecting every tetrahedral candidate into every camera at once can
+    # exceed GPU memory (for DTU scan24 this creates more than 7 GiB of
+    # intermediate tensors). Chunking over points preserves the result while
+    # bounding peak memory.
+    mask = torch.empty(points.shape[0], dtype=torch.bool, device=points.device)
+    for start in range(0, points.shape[0], chunk_size):
+        end = min(start + chunk_size, points.shape[0])
+        point_chunk = points[start:end]
+        ones = torch.ones_like(point_chunk[:, :1])
+        homo_points = torch.cat([point_chunk, ones], dim=-1)
 
-    # uv_points: (n_view, N, 4, 4)
-    # Apply batch matrix multiplication to get uv_points for all cameras
-    view_points = einsum(view_matrices, homo_points, "n_view b c, N c -> n_view N b")
-    view_points = view_points[:, :, :3]
+        view_points = einsum(
+            view_matrices,
+            homo_points,
+            'n_view b c, N c -> n_view N b',
+        )[:, :, :3]
+        uv_points = einsum(
+            intrinsics,
+            view_points,
+            'n_view b c, n_view N c -> n_view N b',
+        )
 
-    uv_points = einsum(intrinsics, view_points, "n_view b c, n_view N c -> n_view N b")
+        z = uv_points[:, :, -1:]
+        uv_points = uv_points[:, :, :2] / z
+        u, v = uv_points[:, :, 0], uv_points[:, :, 1]
+        depth = view_points[:, :, -1]
+        in_frustum = (
+            (depth >= near)
+            & (depth <= far)
+            & (u >= 0)
+            & (u <= W - 1)
+            & (v >= 0)
+            & (v <= H - 1)
+        )
+        mask[start:end] = torch.any(in_frustum, dim=0)
 
-    z = uv_points[:, :, -1:]
-    uv_points = uv_points[:, :, :2] / z
-    u, v = uv_points[:, :, 0], uv_points[:, :, 1]
-
-    # Optionally, we can apply near-far culling
-    # Apply near-far culling
-    depth = view_points[:, :, -1]
-    cull_near_fars = (depth >= near) & (depth <= far)
-
-    # Apply frustum mask
-    mask = torch.any(cull_near_fars & (u >= 0) & (u <= W-1) & (v >= 0) & (v <= H-1), dim=0)
     return mask
 
 
